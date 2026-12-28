@@ -16,8 +16,8 @@ using Microsoft.Win32;
 
 [assembly: AssemblyTitle("Global Protector WiFi")]
 [assembly: AssemblyDescription("Independent GlobalProtect split-routing companion")]
-[assembly: AssemblyVersion("1.1.7.0")]
-[assembly: AssemblyFileVersion("1.1.7.0")]
+[assembly: AssemblyVersion("1.1.9.0")]
+[assembly: AssemblyFileVersion("1.1.9.0")]
 namespace GlobalProtectorWiFi {
     internal static class Program {
         internal const string DefaultTarget = "10.213.134.31";
@@ -144,7 +144,7 @@ namespace GlobalProtectorWiFi {
         readonly bool demo, autoStart;
         readonly TextBox targets = new TextBox(), manualDns = new TextBox(), log = new TextBox();
         readonly CheckBox dnsMode = new CheckBox();
-        readonly Label stateTitle = new Label();
+        readonly Label stateTitle = new Label(), connectionDetail = new Label();
         readonly ActionButton start = new SoftButton();
         readonly Button restore = new Button(), vpn = new Button();
         bool armed, openedVpn; System.Windows.Forms.Timer reconnectTimer;
@@ -184,6 +184,10 @@ namespace GlobalProtectorWiFi {
             heroMark.SetBounds(160,59,80,80); Controls.Add(heroMark);
             stateTitle.SetBounds(24,148,352,38); stateTitle.TextAlign=ContentAlignment.MiddleCenter;
             stateTitle.Font=new Font("Microsoft YaHei UI",18,FontStyle.Bold); Controls.Add(stateTitle);
+            connectionDetail.SetBounds(20,185,360,22);
+            connectionDetail.TextAlign=ContentAlignment.MiddleCenter;
+            connectionDetail.ForeColor=muted;connectionDetail.AutoEllipsis=true;
+            Controls.Add(connectionDetail);
             start.SetBounds(24,213,352,44); Style(start,true);start.Font=new Font("Microsoft YaHei UI",10,FontStyle.Bold);
             start.AccessibleName="启动或停止";
             start.Click+=delegate {if(manualDisconnect) OpenVpn(); else if(recoveryNeeded) StartWorker("Restore"); else if(running || armed) StopWorker(false); else StartWorker("Start");};
@@ -381,7 +385,17 @@ namespace GlobalProtectorWiFi {
             bool dnsWaitSafe=running && armed && !hadError && stateTitle.Text=="DNS 待恢复" && start.Text=="停止";
             OnEvent("{\"Event\":\"DNS_RECOVERED\",\"Data\":\"DNS 已恢复\"}");
             dnsWaitSafe=dnsWaitSafe && running && armed && stateTitle.Text=="已连接";
+            OnEvent("{\"Event\":\"VPN_RECONNECTING\",\"Data\":\"等待重连\"}");
+            bool reconnectSafe=reconnecting && stateTitle.Text=="VPN 重连中" && start.ActionAvailable && !stopping && armed;
+            OnEvent("{\"Event\":\"VPN_DISCONNECTING\",\"Data\":{\"Reason\":\"VpnLost\"}}");
+            reconnectSafe=reconnectSafe && !stopping;
+            OnEvent("{\"Event\":\"VPN_RESUMED\",\"Data\":\"复查网络\"}");
+            OnEvent("{\"Event\":\"READY\"}");
+            OnEvent("{\"Event\":\"CONNECTION_DETAIL\",\"Data\":{\"Transport\":\"SSL · TCP 443\",\"RdpConnected\":true}}");
+            reconnectSafe=reconnectSafe && !reconnecting && stateTitle.Text=="已连接" && connectionDetail.Text.Contains("SSL") && connectionDetail.Text.Contains("远程桌面已连接");
             OnEvent("{\"Event\":\"VPN_DISCONNECTING\",\"Data\":{\"Reason\":\"Stopped\"}}");
+            OnEvent("{\"Event\":\"READY\"}");
+            reconnectSafe=reconnectSafe && stopping && connectionDetail.Text=="" && stateTitle.Text=="正在断开 VPN";
             bool disconnectSafe=running && stopping && !start.ActionAvailable && start.Cursor==Cursors.No;
             OnEvent("{\"Event\":\"VPN_DISCONNECT_MANUAL\",\"Data\":\"手动断开\"}");
             disconnectSafe=disconnectSafe && running && stopping && start.ActionAvailable && start.Text=="打开 GlobalProtect";
@@ -393,7 +407,7 @@ namespace GlobalProtectorWiFi {
             loginProfile=new LoginProfile{Portal="vpn.example.com",Username="test-user",Password="test-password"};bool completeAllowed=EnsureLoginForStart();loginProfile=new LoginProfile();
             bool purpose=Descendants(this).Any(x=>x.Text.Contains("GlobalProtect") && x.Text.Contains("普通网络访问"));
             bool closeFlow=CheckCloseFlow();
-            return noInputs && idle && wait && ready && logWarningSafe && dnsWaitSafe && disconnectSafe && recovery && purpose && settingsTestPassed && missingBlocked && completeAllowed && closeFlow;
+            return noInputs && idle && wait && ready && logWarningSafe && reconnectSafe && dnsWaitSafe && disconnectSafe && recovery && purpose && settingsTestPassed && missingBlocked && completeAllowed && closeFlow;
         }
         bool CheckCloseFlow() {
             ShowInTaskbar=false;Show();Application.DoEvents();running=true;armed=true;int prompts=0;
@@ -413,7 +427,7 @@ namespace GlobalProtectorWiFi {
 
             string status="未启动";
             if(tag=="分流正常")status="已连接";
-            else if(tag=="DNS 待恢复")status="DNS 待恢复";
+            else if(tag=="DNS 待恢复" || tag=="VPN 重连中")status=tag;
             else if(tag=="等待连接" || tag=="等待重连")status="等待 VPN";
             else if(tag=="检查中" || tag=="验证中")status="连接中";
             else if(tag=="恢复中")status="恢复中";
@@ -424,8 +438,9 @@ namespace GlobalProtectorWiFi {
             else if(tag=="需要恢复")status="需要恢复";
             else if(tag=="分流失败" || tag=="已停止" && hadError && stateTitle.Text=="分流失败")status="分流失败";
             else if(tag=="需要查看" || tag=="未开始" || tag=="已停止" && hadError)status="连接失败";
+            if(status!="已连接" && status!="DNS 待恢复" && status!="VPN 重连中")connectionDetail.Text="";
             stateTitle.Text=status;
-            bool warning=status=="需要恢复" || status=="连接失败" || status=="登录失败" || status=="分流失败" || status=="DNS 待恢复" || status=="请手动断开 VPN";
+            bool warning=status=="VPN 重连中" || status=="需要恢复" || status=="连接失败" || status=="登录失败" || status=="分流失败" || status=="DNS 待恢复" || status=="请手动断开 VPN";
             stateTitle.ForeColor=warning?Color.FromArgb(184,102,35):ink;
             tray.Text="Global Protector · "+status;
             RefreshActions();
@@ -452,7 +467,7 @@ namespace GlobalProtectorWiFi {
                     var elevated=new ProcessStartInfo(Application.ExecutablePath,(mode=="Start"?"--autostart":"--recover")+(loginSession==null?"":" --login-session="+loginSession)) {UseShellExecute=true,Verb="runas"};
                     Process.Start(elevated); allowClose=true; Close(); return;
                 }
-                CancelLogin();loginAttempted=false;resumeCycle=resume;
+                CancelLogin();loginAttempted=false;resumeCycle=resume;reconnecting=resume;
                 manualDisconnect=false;engineCompleted=false;cleanupSucceeded=false;finishedReason=null;
                 hadError=false; lastError=""; stopping=mode=="Restore"; armed=mode=="Start"; if(!resume) openedVpn=false;
                 string path=ExtractEngine();
@@ -508,17 +523,52 @@ namespace GlobalProtectorWiFi {
                 catch(Exception error) { MessageBox.Show(this,error.Message,"无法保存安装包",MessageBoxButtons.OK,MessageBoxIcon.Error); }
             }
         }
+        bool reconnecting;
+        void ShowTransport(object data) {
+            var details=data as Dictionary<string,object>;
+            if(details==null || stopping || !running || !armed || reconnecting)return;
+            object protocol,rdp;
+            details.TryGetValue("Transport",out protocol);
+            details.TryGetValue("RdpConnected",out rdp);
+            string vpn=Convert.ToString(protocol);
+            string desktop=rdp is bool ? ((bool)rdp?"远程桌面已连接":"远程桌面未连接") : "";
+            connectionDetail.Text=String.Join("  ·  ",new[]{vpn,desktop}.Where(s=>s.Length>0));
+        }
+        void SplitReady(bool dnsPending) {
+            if(stopping || !running || !armed)return;
+            CancelLogin();
+            bool resumed=reconnecting; reconnecting=false;
+            SetStatus(dnsPending?"DNS 待恢复":"分流正常");
+            if(!demo)tray.Visible=true;
+            if(resumed && VietnamWebSession.Bundled) {
+                SetVietnamWebStatus("正在检查远程桌面连接…");
+                StartVietnamWeb(true,"Recover");
+            } else StartVietnamWeb();
+        }
         void OnEvent(string line) {
             try {
                 var evt=Program.Json.Deserialize<Dictionary<string,object>>(line); string name=Convert.ToString(evt["Event"]); object data=evt.ContainsKey("Data")?evt["Data"]:null;
                 if(name=="WAITING_FOR_VPN") { if(stopping)return; SetStatus("等待连接"); Append("等待 VPN 连接。"); if(!openedVpn) { openedVpn=true; OpenVpn(); } if(!loginAttempted){loginAttempted=true;BeginLogin();} }
                 else if(name=="VPN_DETECTED") { CancelLogin();SetStatus("验证中");Append(Convert.ToString(data)); }
                 else if(name=="APPLIED_TEMPORARY_SPLIT") { SetStatus("验证中"); Append("临时分流已应用，正在验证。"); }
-                else if(name=="READY") { CancelLogin();SetStatus("分流正常"); Append("路由、公网和 DNS 验证通过。"); tray.Visible=true; StartVietnamWeb(); }
+                else if(name=="READY") { Append("路由、公网和 DNS 验证通过。"); SplitReady(false); }
+                else if(name=="VPN_RECONNECTING") {
+                    if(stopping || !armed)return;
+                    CancelLogin();reconnecting=true;
+                    SetVietnamActions("正在等待 VPN 恢复。");
+                    SetStatus("VPN 重连中");connectionDetail.Text="正在等待 GlobalProtect 恢复隧道";
+                    SetVietnamWebStatus("");Append(Convert.ToString(data));
+                }
+                else if(name=="VPN_RESUMED") { if(!stopping) { SetStatus("验证中");Append(Convert.ToString(data)); } }
+                else if(name=="CONNECTION_DETAIL") { ShowTransport(data); }
                 else if(name=="ERROR" || name=="ROLLBACK_FAILED") { CancelLogin();StopVietnamWeb();hadError=true; var d=data as Dictionary<string,object>; lastError=d!=null && d.ContainsKey("Message")?Convert.ToString(d["Message"]):Convert.ToString(data); Append(lastError); SetStatus(name=="ERROR"?"分流失败":"需要恢复"); }
                 else if(name=="RESTORED") { CancelLogin();Append("临时改动已恢复。"); if(!hadError)SetStatus("已恢复"); }
                 else if(name=="VPN_LOST") { CancelLogin();StopVietnamWeb();Append(Convert.ToString(data));SetStatus("恢复中"); }
-                else if(name=="VPN_DISCONNECTING") { CancelLogin();StopVietnamWeb();stopping=true;SetStatus("正在断开 VPN"); }
+                else if(name=="VPN_DISCONNECTING") {
+                    var reason=data as Dictionary<string,object>;
+                    if(reason!=null && reason.ContainsKey("Reason") && Convert.ToString(reason["Reason"])=="VpnLost")return;
+                    CancelLogin();StopVietnamWeb();stopping=true;SetStatus("正在断开 VPN");
+                }
                 else if(name=="VPN_DISCONNECT_MANUAL") {
                     CancelLogin();stopping=true;manualDisconnect=true;
                     Append(Convert.ToString(data));SetStatus("请手动断开 VPN");
@@ -536,7 +586,7 @@ namespace GlobalProtectorWiFi {
                 else if(name=="HEALTH") { }
                 else if(name=="LOG_WARNING") { Append("日志文件暂时无法写入，助手继续运行。"); }
                 else if(name=="DNS_FALLBACK") { Append("VPN DNS 不可用，已切换到原网络的 DNS。"); }
-                else if(name=="DNS_DEGRADED") { SetStatus("DNS 待恢复"); Append(Convert.ToString(data)); StartVietnamWeb(); }
+                else if(name=="DNS_DEGRADED") { Append(Convert.ToString(data)); SplitReady(true); }
                 else if(name=="DNS_RECOVERED") { SetStatus("分流正常"); Append(Convert.ToString(data)); }
                 else if(name=="VPN_TARGET_PROBE") {
                     var result=data as Dictionary<string,object>;

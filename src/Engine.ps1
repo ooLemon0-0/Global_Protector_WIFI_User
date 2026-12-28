@@ -18,7 +18,7 @@ $script:Runtime=$DataDirectory
 $script:StatePath=Join-Path $script:Runtime 'state.json'
 $script:StopPath=Join-Path $script:Runtime 'stop.request'
 $script:LogPath=Join-Path $script:Runtime 'events.jsonl'
-$script:ToolVersion='1.0.7'
+$script:ToolVersion='1.1.9'
 $script:OwnerProcess=$null
 
 function Test-StopRequested {
@@ -325,6 +325,15 @@ function Assert-VpnSession($State) {
     $matchingIp=@(Get-NetIPAddress -InterfaceIndex $State.VpnIndex -AddressFamily IPv4 | Where-Object IPAddress -eq $State.VpnAddress)
     if ($matchingIp.Count -ne 1) { throw 'GlobalProtect 已切换会话，会话设置未应用。' }
 }
+function Confirm-StartupVpn($State) {
+    # TCP and DNS verification can return after GlobalProtect has started tearing down the tunnel.
+    foreach ($sample in 1..2) {
+        if (Test-StopRequested) { return 'Stopped' }
+        if ((Get-SameVpn $State).Status -ne 'Up') { return 'Disconnected' }
+        if ($sample -eq 1) { Start-Sleep -Seconds 1 }
+    }
+    return 'Active'
+}
 function Apply-Split($State) {
     Assert-VpnSession $State
     foreach ($target in $State.AddedTargets) {
@@ -338,7 +347,7 @@ function Apply-Split($State) {
         Clear-DnsClientCache
     }
 }
-function Sync-VpnDefaultRoute($State,$Guard) {
+function Sync-VpnDefaultRoute($State,$Guard,[switch]$AfterReconnect) {
     # Other adapters can appear or disappear during Windows route discovery. Only
     # act if the original VPN default persists across separate observations.
     if (Test-StopRequested) { return 'Stopped' }
@@ -367,8 +376,11 @@ function Sync-VpnDefaultRoute($State,$Guard) {
     $addresses=@(Get-NetIPAddress -InterfaceIndex $State.VpnIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue |
         Where-Object IPAddress -eq $State.VpnAddress)
     if ($addresses.Count -ne 1) { throw 'GlobalProtect 会话地址已变化，无法重新应用分流。' }
-    foreach ($target in $State.Targets) {
-        if (($target+'/32') -notin $routes.DestinationPrefix) { throw 'VPN 内网目标路由已变化，无法重新应用分流。' }
+    $missing=@($State.Targets | Where-Object { ($_+'/32') -notin $routes.DestinationPrefix })
+    foreach ($target in $missing) {
+        if (-not $AfterReconnect -or $target -notin $State.AddedTargets) {
+            throw 'VPN 内网目标路由已变化，无法重新应用分流。'
+        }
     }
 
     $Guard.Repairs=@($Guard.Repairs | Where-Object { ($now-$_).TotalSeconds -lt 60 })
@@ -377,11 +389,78 @@ function Sync-VpnDefaultRoute($State,$Guard) {
     }
     if (Test-StopRequested) { return 'Stopped' }
     if ((Get-SameVpn $State).Status -ne 'Up') { return 'Disconnected' }
+    # Only rebuild our own missing host routes after a confirmed adapter outage.
+    # A routine route refresh must never introduce or replace host routes.
+    foreach ($target in $missing) {
+        if (Test-StopRequested) { return 'Stopped' }
+        Assert-VpnSession $State
+        New-NetRoute -DestinationPrefix ($target+'/32') -InterfaceIndex $State.VpnIndex -NextHop $State.VpnNextHop -RouteMetric 1 -PolicyStore ActiveStore -AddressFamily IPv4 | Out-Null
+    }
+    if (Test-StopRequested) { return 'Stopped' }
     Remove-NetRoute -DestinationPrefix '0.0.0.0/0' -InterfaceIndex $State.VpnIndex -NextHop $original[0].NextHop -PolicyStore ActiveStore -AddressFamily IPv4 -Confirm:$false
     $Guard.Repairs+=@($now)
     $Guard.SeenSince=$null
     Write-Event 'VPN_DEFAULT_REPAIRED' '已重新应用分流，正在复查网络。'
     return 'Repaired'
+}
+function Get-ReconnectPlan($State) {
+    # Read-only. Don't reuse a stale snapshot on another tunnel or Wi-Fi network.
+    $vpn=Get-SameVpn $State
+    if ($vpn.Status -ne 'Up' -or -not (Test-PhysicalBaseline $State)) { return }
+    $ips=@(Get-NetIPAddress -InterfaceIndex $State.VpnIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+        Where-Object IPAddress -notlike '169.254.*')
+    if ($ips.Count -ne 1 -or $ips[0].IPAddress -ne $State.VpnAddress) { return }
+    $routes=@(Get-NetRoute -AddressFamily IPv4 -PolicyStore ActiveStore | Where-Object InterfaceIndex -eq $State.VpnIndex)
+    $defaults=@($routes | Where-Object DestinationPrefix -eq '0.0.0.0/0')
+    if ($defaults.Count -gt 1 -or ($defaults.Count -eq 1 -and $defaults[0].NextHop -ne $State.VpnNextHop)) { return }
+    if (@($routes | Where-Object DestinationPrefix -in @('0.0.0.0/1','128.0.0.0/1')).Count) { return }
+    if (@(Get-NetRoute -InterfaceIndex $State.VpnIndex -AddressFamily IPv6 -PolicyStore ActiveStore -ErrorAction SilentlyContinue |
+            Where-Object DestinationPrefix -eq '::/0').Count) { return }
+    $missing=@()
+    foreach ($target in $State.Targets) {
+        $matchesForTarget=@($routes | Where-Object DestinationPrefix -eq ($target+'/32'))
+        if ($matchesForTarget.Count -eq 0) {
+            if ($defaults.Count -ne 1 -or $target -notin $State.AddedTargets) { return }
+            $missing+=$target
+        } elseif ($matchesForTarget.Count -ne 1 -or ($target -in $State.AddedTargets -and $matchesForTarget[0].NextHop -ne $State.VpnNextHop)) { return }
+    }
+    if (!$defaults.Count -and (Get-BestRoute '1.1.1.1').InterfaceIndex -ne $State.LocalIndex) { return }
+    [pscustomobject]@{Key=([string]$defaults.Count+'|'+($missing -join ','));HasDefault=($defaults.Count -eq 1)}
+}
+function Wait-VpnRecovery($State,$Guard,[int]$TimeoutSeconds=30) {
+    Write-Event 'VPN_RECONNECTING' ('VPN 隧道中断，等待 GlobalProtect 自动恢复，最长 '+$TimeoutSeconds+' 秒。')
+    $until=(Get-Date).AddSeconds($TimeoutSeconds)
+    $stableSince=$null; $stableKey=''; $Guard.SeenSince=$null
+    do {
+        if (Test-StopRequested) { return 'Stopped' }
+        $plan=$null
+        try { $plan=Get-ReconnectPlan $State } catch { } # transient CIM enumeration during adapter replacement
+        $now=Get-Date
+        if ($null -eq $plan) { $stableSince=$null }
+        elseif ($null -eq $stableSince -or $plan.Key -ne $stableKey) {
+            $stableSince=$now; $stableKey=$plan.Key
+        } elseif (($now-$stableSince).TotalSeconds -ge 2) {
+            if (Test-StopRequested) { return 'Stopped' }
+            if ($plan.HasDefault) {
+                $Guard.SeenSince=$stableSince
+                try { $sync=Sync-VpnDefaultRoute $State $Guard -AfterReconnect }
+                catch {
+                    if (Test-StopRequested) { return 'Stopped' }
+                    # Never turn an uncertain handover into a Disconnect click.
+                    Write-Event 'VPN_RECHECK_FAILED' $_.Exception.Message
+                    if (-not (Test-VpnDown)) { return 'VpnLost' }
+                    $stableSince=$null; Start-Sleep -Seconds 1; continue
+                }
+                if ($sync -eq 'Stopped') { return 'Stopped' }
+                if ($sync -notin @('Clear','Repaired')) { $stableSince=$null; Start-Sleep -Seconds 1; continue }
+            }
+            Write-Event 'VPN_RESUMED' '隧道已恢复，正在复查分流与远程桌面。'
+            return 'Resumed'
+        }
+        Start-Sleep -Seconds 1
+    } while ((Get-Date) -lt $until)
+    if (Test-StopRequested) { return 'Stopped' }
+    return 'VpnLost'
 }
 function Restore-Split($State,[switch]$OnlyWhenVpnDown) {
     $adapter=Get-SameVpn $State
@@ -413,13 +492,22 @@ function Restore-Split($State,[switch]$OnlyWhenVpnDown) {
     if ($failures.Count -gt 0) { throw ($failures -join '; ') }
 }
 function Complete-VpnSession([string]$Reason,$State,[bool]$WaitingForVpn) {
-    if ($Reason -eq 'VpnLost') { Write-Event 'VPN_LOST' '检测到 GlobalProtect 掉线，准备清理本次分流。' }
+    if ($Reason -eq 'VpnLost' -and (Test-StopRequested)) { $Reason='Stopped' }
+    if ($Reason -eq 'VpnLost') {
+        # A loss is a notification, never an instruction to click Disconnect.
+        # Recheck here as the official client may win the race during cleanup.
+        if (-not (Test-VpnDown) -or -not (Wait-VpnDown 3)) {
+            throw 'VPN 已重新上线，但无法确认原会话。已保留当前连接，请检查网络后再恢复。'
+        }
+        Write-Event 'VPN_LOST' 'VPN 仍未恢复，清理临时分流后继续等待连接。'
+        Write-Event 'VPN_DISCONNECTED' @{Reason=$Reason}
+    }
     if ($WaitingForVpn -and $Reason -in @('Stopped','Fault')) {
         Write-Event 'VPN_DISCONNECTING' @{Reason=$Reason}
         # The login click may already be queued in the official client.
         for ($observe=0;$observe -lt 8 -and (Test-VpnDown);$observe++) { Start-Sleep -Seconds 1 }
     }
-    Request-ManagedVpnDisconnect $Reason
+    if ($Reason -ne 'VpnLost') { Request-ManagedVpnDisconnect $Reason }
     if ($null -ne $State) {
         Restore-Split $State -OnlyWhenVpnDown
         $State.Stage='restored'; Save-State $State
@@ -431,19 +519,71 @@ function Test-Tcp([string]$Address,[int]$Port) {
     try { $task=$client.ConnectAsync($Address,$Port); return ($task.Wait(3000) -and $client.Connected) }
     catch { return $false } finally { $client.Dispose() }
 }
+function Get-TransportFromLog([string[]]$Lines) {
+    for ($i=$Lines.Length-1;$i -ge 0;$i--) {
+        if ($Lines[$i] -match 'Connected ipsec to .+\(4501\)') { return 'IPSec · UDP 4501' }
+        if ($Lines[$i] -match 'Connected ssl tunnel to .+\(443\)') { return 'SSL · TCP 443' }
+        if ($Lines[$i] -match 'Trying to do (?:ipsec|SSL) connection|----Tunnel creation starts') { break }
+    }
+    return ''
+}
+function Get-TunnelTransport {
+    # An HTTPS control connection alone doesn't mean the tunnel uses SSL.
+    # Only return a transport label. Never include raw log text in diagnostics.
+    try {
+        $path=(Get-Process -Name PanGPS -ErrorAction Stop | Select-Object -First 1).Path
+        if (-not $path) {
+            $image=(Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\PanGPS' -Name ImagePath -ErrorAction Stop).ImagePath
+            if ($image -match '^"([a-z]:\\[^"]+\\PanGPS\.exe)"') { $path=$Matches[1] }
+        }
+        if ($path -match '^[a-z]:\\') {
+            $file=Join-Path (Split-Path -LiteralPath $path) 'PanGPS.log'
+            return Get-TransportFromLog @(Get-Content -LiteralPath $file -Tail 800 -ErrorAction Stop)
+        }
+    } catch { }
+    return ''
+}
+function Get-RdpConnection($State) {
+    if (-not $RdpDiagnosticTarget -or $RdpDiagnosticTarget -notin $State.Targets) { return $null }
+    try {
+        $connections=[Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpConnections()
+        foreach ($c in $connections) {
+            if ($c.State -eq 'Established' -and $c.RemoteEndPoint.Port -eq 3389 -and
+                $c.RemoteEndPoint.Address.ToString() -eq $RdpDiagnosticTarget -and
+                $c.LocalEndPoint.Address.ToString() -eq $State.VpnAddress) { return $true }
+        }
+        return $false
+    } catch { return $null }
+}
+function Test-SystemDns {
+    # Run both lookups concurrently. A slow resolver must not block the VPN
+    # monitor for multiple Windows DNS timeout intervals.
+    try {
+        $queries=[Threading.Tasks.Task[]]@([Net.Dns]::GetHostAddressesAsync('example.com'),[Net.Dns]::GetHostAddressesAsync('example.org'))
+        return Wait-DnsAnswer $queries
+    } catch { return $false }
+}
+function Wait-DnsAnswer([Threading.Tasks.Task[]]$Queries,[int]$TimeoutMs=1500) {
+    try {
+        $timer=[Diagnostics.Stopwatch]::StartNew()
+        while ($queries.Count -gt 0 -and $timer.ElapsedMilliseconds -lt $TimeoutMs) {
+            $remaining=[Math]::Max(1,$TimeoutMs-[int]$timer.ElapsedMilliseconds)
+            $done=[Threading.Tasks.Task]::WaitAny($queries,$remaining)
+            if ($done -lt 0) { break }
+            $result=$queries[$done]
+            if ($result.Status -eq 'RanToCompletion' -and @($result.Result | Where-Object AddressFamily -eq 'InterNetwork').Count) { return $true }
+            $queries=[Threading.Tasks.Task[]]@($queries | Where-Object { $_ -ne $result })
+        }
+    } catch { }
+    return $false
+}
 function Test-ConnectionResult($State) {
     $targetRoutes=@($State.Targets | ForEach-Object { Get-BestRoute $_ })
     $routesCorrect=@($targetRoutes | Where-Object InterfaceIndex -ne $State.VpnIndex).Count -eq 0
     $webRoute=Get-BestRoute '1.1.1.1'
-    $rdp=$null # Service ports are not probed; users open their own applications.
+    $rdp=$null # Track established RDP separately from port reachability.
     $web=Test-Tcp '1.1.1.1' 443
-    $dns=$false
-    foreach ($name in @('example.com','example.org')) {
-        try {
-            $answers=@(Resolve-DnsName $name -Type A -DnsOnly -QuickTimeout -ErrorAction Stop | Where-Object IPAddress)
-            if ($answers.Count -gt 0) { $dns=$true; break }
-        } catch { }
-    }
+    $dns=Test-SystemDns
     [pscustomobject]@{
         RdpViaVpn=$routesCorrect
         InternetViaOriginalAdapter=([int]$webRoute.InterfaceIndex -eq [int]$State.LocalIndex)
@@ -478,6 +618,139 @@ function Get-HealthDecision($Result,[int]$PreviousFailures) {
     }
     $failures=$PreviousFailures+1
     [pscustomobject]@{Rollback=($failures -ge 3);Failures=$failures;Reason='Public IP connectivity check failed.'}
+}
+
+function Confirm-RouteMismatch($State) {
+    # Proxy and adapter transitions may happen halfway through the health
+    # check. A single inconsistent route snapshot must not disconnect the VPN.
+    Start-Sleep -Seconds 2
+    if (Test-StopRequested) { return 'Stopped' }
+    if ((Get-SameVpn $State).Status -ne 'Up') { return 'VpnLost' }
+    if ((Get-BestRoute '1.1.1.1').InterfaceIndex -ne $State.LocalIndex) { return 'Mismatch' }
+    foreach ($target in $State.Targets) {
+        if ((Get-BestRoute $target).InterfaceIndex -ne $State.VpnIndex) { return 'Mismatch' }
+    }
+    return 'Clear'
+}
+function Watch-Split($state,$routeGuard,[bool]$Resumed) {
+    if (-not $Resumed) {
+        for ($tick=0; $tick -lt 8; $tick++) {
+            if (Test-StopRequested) { return 'Stopped' }
+            Start-Sleep -Seconds 1
+        }
+    }
+    $startupResult='RouteMismatch'
+    $targetChecked=$false
+    for ($attempt=1;$attempt -le 3;$attempt++) {
+        if (Test-StopRequested) { return 'Stopped' }
+        $routeStatus=Sync-VpnDefaultRoute $state $routeGuard
+        if ($routeStatus -eq 'Waiting') {
+            Start-Sleep -Seconds 3
+            $routeStatus=Sync-VpnDefaultRoute $state $routeGuard
+        }
+        if ($routeStatus -eq 'Disconnected') { return 'VpnLost' }
+        if ($routeStatus -eq 'Stopped') { return 'Stopped' }
+        if ($routeStatus -eq 'Waiting') { continue }
+        $result=Test-ConnectionResult $state
+        $startupResult=Get-StartupResult $result
+        Write-Event 'VERIFICATION' $result
+        if ($startupResult -in @('Ready','DnsPending')) { break }
+        if ($result.RdpViaVpn -and -not $targetChecked) {
+            Write-VpnTargetDiagnostic $state
+            $targetChecked=$true
+        }
+        Start-Sleep -Seconds 2
+    }
+    $startupVpn=Confirm-StartupVpn $state
+    if ($startupVpn -eq 'Disconnected') { return 'VpnLost' }
+    if ($startupVpn -eq 'Stopped') { return 'Stopped' }
+    if ($startupResult -eq 'RouteMismatch') { throw '分流后，内网和公网流量未走预期网卡，正在恢复设置。' }
+    if ($startupResult -eq 'PublicUnreachable') { throw '分流后仍无法连接公网 IP，正在恢复设置。请检查网络和 GlobalProtect 隧道。' }
+    if ($startupResult -eq 'DnsPending') { Write-Event 'DNS_DEGRADED' '分流路由与公网 IP 检查通过。DNS 暂时无响应，助手保持分流并继续重试。' }
+    else { Write-Event 'READY' 'Routing, public IP and public DNS checks passed.' }
+    $transport=Get-TunnelTransport
+    $lastDetail=''
+    $lastDnsFingerprint=''
+    $nextHealthCheck=Get-Date
+    $healthFailures=0
+    $dnsFailures=if ($startupResult -eq 'DnsPending') {1} else {0}
+    $nextDnsFallback=(Get-Date).AddSeconds(15)
+    while ($true) {
+        $routeStatus=Sync-VpnDefaultRoute $state $routeGuard
+        if ($routeStatus -eq 'Disconnected') { return 'VpnLost' }
+        if ($routeStatus -eq 'Stopped') { return 'Stopped' }
+        if ($routeStatus -eq 'Waiting') { Start-Sleep -Seconds 3; continue }
+        if ($routeStatus -eq 'Repaired') { $nextHealthCheck=Get-Date }
+        $dnsObservation=Get-VpnDnsObservation $state
+        $dnsFingerprint=(@($dnsObservation.EffectiveServers) -join ',')+'|'+$dnsObservation.NameServer
+        if ($dnsFingerprint -cne $lastDnsFingerprint) {
+            Write-Event 'DNS_OBSERVED' $dnsObservation
+            $lastDnsFingerprint=$dnsFingerprint
+            $nextHealthCheck=Get-Date
+        }
+        if ((Get-Date) -ge $nextHealthCheck) {
+            $health=Test-ConnectionResult $state
+            if ((Get-SameVpn $state).Status -ne 'Up') { return 'VpnLost' }
+            if (Test-StopRequested) { return 'Stopped' }
+            $rdp=Get-RdpConnection $state
+            $detail=$transport+'|'+[string]$rdp
+            if ($detail -ne $lastDetail) {
+                Write-Event 'CONNECTION_DETAIL' @{Transport=$transport;RdpConnected=$rdp}
+                $lastDetail=$detail
+            }
+            $decision=Get-HealthDecision $health $healthFailures
+            Write-Event 'HEALTH' ([ordered]@{Result=$health;Decision=$decision;Dns=$dnsObservation})
+            if ($decision.Rollback) {
+                if (-not $health.RdpViaVpn -or -not $health.InternetViaOriginalAdapter) {
+                    $confirmed=Confirm-RouteMismatch $state
+                    if ($confirmed -eq 'Clear') {
+                        Write-Event 'ROUTES_STABLE' '路由复查已正常，保持当前连接。'
+                        continue
+                    }
+                    if ($confirmed -in @('Stopped','VpnLost')) { return $confirmed }
+                }
+                # The route can return during the connectivity probe itself.
+                $routeStatus=Sync-VpnDefaultRoute $state $routeGuard
+                if ($routeStatus -eq 'Disconnected') { return 'VpnLost' }
+                if ($routeStatus -eq 'Stopped') { return 'Stopped' }
+                if ($routeStatus -in @('Waiting','Repaired')) { Start-Sleep -Seconds 3; continue }
+            }
+            $healthFailures=$decision.Failures
+            if ($decision.Rollback) { throw ($decision.Reason+' Stopping and restoring the original VPN configuration.') }
+            if ($health.InternetTcpReachable -and -not $health.SystemDnsWorking) {
+                $dnsFailures++
+                if ($dnsFailures -eq 1) { Write-Event 'DNS_DEGRADED' 'DNS 暂时不可用，正在重试。' }
+                if ($dnsFailures -ge 2 -and -not $PreferredDns -and $state.DnsSource -ne 'Physical' -and (Get-Date) -ge $nextDnsFallback) {
+                    $nextDnsFallback=(Get-Date).AddSeconds(60)
+                    try { [void](Repair-AutomaticDns $state) }
+                    catch { Write-Event 'DNS_FALLBACK_FAILED' $_.Exception.Message }
+                }
+            } elseif ($health.SystemDnsWorking -and $dnsFailures -gt 0) {
+                $dnsFailures=0
+                Write-Event 'DNS_RECOVERED' 'DNS 解析已恢复。'
+            }
+            $nextHealthCheck=(Get-Date).AddSeconds(15)
+        }
+        Start-Sleep -Seconds 3
+    }
+}
+function Watch-VpnSession($State) {
+    $guard=[pscustomobject]@{SeenSince=$null;Repairs=@()}
+    $resumed=$false
+    while ($true) {
+        try { $outcome=Watch-Split $State $guard $resumed }
+        catch {
+            # Adapter changes can invalidate an in-flight route or DNS query.
+            if (Test-StopRequested) { return 'Stopped' }
+            if (-not (Test-VpnDown)) { throw }
+            $outcome='VpnLost'
+        }
+        if ($outcome -eq 'Stopped' -or (Test-StopRequested)) { return 'Stopped' }
+        if ($outcome -ne 'VpnLost') { throw '分流监控状态异常。' }
+        $recovery=Wait-VpnRecovery $State $guard
+        if ($recovery -ne 'Resumed') { return $recovery }
+        $resumed=$true
+    }
 }
 
 if ($Mode -eq 'Library') { return }
@@ -577,92 +850,11 @@ try {
     Save-State $state
     $mustRestore=$true
     Apply-Split $state
-    if ($state.DnsSource -eq 'Pending' -and -not (Test-StopRequested)) {
-        try { [void](Set-PhysicalDnsFallback $state) }
-        catch { Write-Event 'DNS_FALLBACK_FAILED' $_.Exception.Message }
-    }
+    # Let the monitor retry DNS once routes are usable instead of holding up RDP.
     Write-Event 'DNS_AFTER_APPLY' (Get-VpnDnsObservation $state)
     $state.Stage='applied'; Save-State $state
     Write-Event 'APPLIED_TEMPORARY_SPLIT' 'RDP target uses VPN. Ordinary internet destinations use the original physical route.'
-    Start-Sleep -Seconds 8
-    $startupResult='RouteMismatch'
-    $targetChecked=$false
-    $routeGuard=[pscustomobject]@{SeenSince=$null;Repairs=@()}
-    for ($attempt=1;$attempt -le 3;$attempt++) {
-        if (Test-StopRequested) { return }
-        $routeStatus=Sync-VpnDefaultRoute $state $routeGuard
-        if ($routeStatus -eq 'Waiting') {
-            Start-Sleep -Seconds 3
-            $routeStatus=Sync-VpnDefaultRoute $state $routeGuard
-        }
-        if ($routeStatus -eq 'Disconnected') { $endReason='VpnLost'; return }
-        if ($routeStatus -eq 'Stopped') { return }
-        if ($routeStatus -eq 'Waiting') { continue }
-        $result=Test-ConnectionResult $state
-        $startupResult=Get-StartupResult $result
-        Write-Event 'VERIFICATION' $result
-        if ($startupResult -eq 'Ready') { break }
-        if ($result.RdpViaVpn -and -not $targetChecked) {
-            Write-VpnTargetDiagnostic $state
-            $targetChecked=$true
-        }
-        if ($attempt -eq 2 -and -not $PreferredDns -and $state.DnsSource -ne 'Physical' -and $startupResult -eq 'DnsPending') {
-            try { [void](Repair-AutomaticDns $state) }
-            catch { Write-Event 'DNS_FALLBACK_FAILED' $_.Exception.Message }
-        }
-        Start-Sleep -Seconds 2
-    }
-    if ($startupResult -eq 'RouteMismatch') { throw '分流后，内网和公网流量未走预期网卡，正在恢复设置。' }
-    if ($startupResult -eq 'PublicUnreachable') { throw '分流后仍无法连接公网 IP，正在恢复设置。请检查网络和 GlobalProtect 隧道。' }
-    if ($startupResult -eq 'DnsPending') { Write-Event 'DNS_DEGRADED' '分流路由与公网 IP 检查通过。DNS 暂时无响应，助手保持分流并继续重试。' }
-    else { Write-Event 'READY' 'Routing, public IP and public DNS checks passed.' }
-    $lastDnsFingerprint=''
-    $nextHealthCheck=Get-Date
-    $healthFailures=0
-    $dnsFailures=if ($startupResult -eq 'DnsPending') {1} else {0}
-    $nextDnsFallback=(Get-Date).AddSeconds(15)
-    while ($true) {
-        $routeStatus=Sync-VpnDefaultRoute $state $routeGuard
-        if ($routeStatus -eq 'Disconnected') { $endReason='VpnLost'; break }
-        if ($routeStatus -eq 'Stopped') { break }
-        if ($routeStatus -eq 'Waiting') { Start-Sleep -Seconds 3; continue }
-        if ($routeStatus -eq 'Repaired') { $nextHealthCheck=Get-Date }
-        $dnsObservation=Get-VpnDnsObservation $state
-        $dnsFingerprint=(@($dnsObservation.EffectiveServers) -join ',')+'|'+$dnsObservation.NameServer
-        if ($dnsFingerprint -cne $lastDnsFingerprint) {
-            Write-Event 'DNS_OBSERVED' $dnsObservation
-            $lastDnsFingerprint=$dnsFingerprint
-            $nextHealthCheck=Get-Date
-        }
-        if ((Get-Date) -ge $nextHealthCheck) {
-            $health=Test-ConnectionResult $state
-            $decision=Get-HealthDecision $health $healthFailures
-            Write-Event 'HEALTH' ([ordered]@{Result=$health;Decision=$decision;Dns=$dnsObservation})
-            if ($decision.Rollback -and -not $health.InternetViaOriginalAdapter) {
-                # The route can return during the connectivity probe itself.
-                $routeStatus=Sync-VpnDefaultRoute $state $routeGuard
-                if ($routeStatus -eq 'Disconnected') { $endReason='VpnLost'; break }
-                if ($routeStatus -eq 'Stopped') { break }
-                if ($routeStatus -in @('Waiting','Repaired')) { Start-Sleep -Seconds 3; continue }
-            }
-            $healthFailures=$decision.Failures
-            if ($decision.Rollback) { throw ($decision.Reason+' Stopping and restoring the original VPN configuration.') }
-            if ($health.InternetTcpReachable -and -not $health.SystemDnsWorking) {
-                $dnsFailures++
-                if ($dnsFailures -eq 1) { Write-Event 'DNS_DEGRADED' 'DNS 暂时不可用，正在重试。' }
-                if ($dnsFailures -ge 2 -and -not $PreferredDns -and $state.DnsSource -ne 'Physical' -and (Get-Date) -ge $nextDnsFallback) {
-                    $nextDnsFallback=(Get-Date).AddSeconds(60)
-                    try { [void](Repair-AutomaticDns $state) }
-                    catch { Write-Event 'DNS_FALLBACK_FAILED' $_.Exception.Message }
-                }
-            } elseif ($health.SystemDnsWorking -and $dnsFailures -gt 0) {
-                $dnsFailures=0
-                Write-Event 'DNS_RECOVERED' 'DNS 解析已恢复。'
-            }
-            $nextHealthCheck=(Get-Date).AddSeconds(15)
-        }
-        Start-Sleep -Seconds 3
-    }
+    $endReason=Watch-VpnSession $state
 } catch {
     $failure=$_
     $tunnelDown=$false

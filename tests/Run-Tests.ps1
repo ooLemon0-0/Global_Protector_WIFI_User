@@ -1,5 +1,5 @@
 ﻿$ErrorActionPreference='Stop'
-. (Join-Path $PSScriptRoot '..\src\Engine.ps1') -Mode Library
+. (Join-Path $PSScriptRoot '..\src\Engine.ps1') -Mode Library -DataDirectory (Join-Path $PSScriptRoot 'bin\mock-session')
 function Assert([bool]$Condition,[string]$Message) { if (-not $Condition) { throw $Message } }
 function Reset-Fixture {
     $script:Target='192.0.2.10'; $script:AllowedDns='8.8.8.8'
@@ -88,11 +88,7 @@ function Test-DnsServer {
     $script:DnsProbes+=($Server+' '+$Name)
     return [bool]$script:DnsProbeResults[($Server+' '+$Name)]
 }
-function Resolve-DnsName {
-    [CmdletBinding()]param($Name,$Type,[switch]$DnsOnly,[switch]$QuickTimeout)
-    if ($script:FailResolve) { throw 'Injected resolver failure' }
-    [pscustomobject]@{IPAddress='36.152.44.93'}
-}
+function Test-SystemDns { return (-not $script:FailResolve) }
 
 Reset-Fixture
 $physicalBefore=$script:Routes[0] | ConvertTo-Json -Compress
@@ -422,6 +418,27 @@ try {
 }
 
 $script:ControllerPath=''
+$script:StopPath=Join-Path $PSScriptRoot ('bin\startup-stop-'+[guid]::NewGuid().ToString('N')+'.request')
+function Start-Sleep {
+    param($Seconds)
+    if ($script:StartupScenario -eq 'Dropped') { $script:FakeVpn.Status='Disabled' }
+    if ($script:StartupScenario -eq 'Stopped') { Set-Content -LiteralPath $script:StopPath -Value 'test stop' }
+}
+try {
+    foreach ($script:StartupScenario in @('Active','Dropped','Stopped')) {
+        Reset-Fixture
+        Apply-Split $script:Fixture
+        $script:Writes=@()
+        $startupResult=Test-ConnectionResult $script:Fixture
+        Assert $startupResult.Success 'Startup fixture was not ready before the tunnel recheck.'
+        $expected=if ($script:StartupScenario -eq 'Dropped') {'Disconnected'} else {$script:StartupScenario}
+        Assert ((Confirm-StartupVpn $script:Fixture) -eq $expected -and $script:Writes.Count -eq 0) 'Startup verification accepted a stale tunnel or a stop request.'
+    }
+    'PASS: startup VPN recheck rejects a tunnel lost after a successful probe or a pending stop request.'
+} finally {
+    Remove-Item -LiteralPath $script:StopPath -ErrorAction SilentlyContinue
+    Remove-Item Function:\Start-Sleep
+}
 $script:StatePath=Join-Path $PSScriptRoot ('bin\vpn-stop-'+[guid]::NewGuid().ToString('N')+'.json')
 $script:StopEvents=@()
 $script:AutoRequests=0
@@ -474,4 +491,103 @@ try {
 } finally {
     Remove-Item Function:\Start-Sleep,Function:\Start-Process
     Remove-Item -LiteralPath $script:StatePath -ErrorAction SilentlyContinue
+}
+
+# Replay a service timeout, the brief removal of the PANGP interface's routes
+# and the return of the same tunnel, without launching the client or waiting.
+function Get-Date { $script:ReplayTime }
+function Test-StopRequested { return $script:SimulatedStop }
+function Get-TunnelTransport { return 'SSL · TCP 443' }
+function Get-RdpConnection { return $script:DesktopUp }
+function Start-Process { $script:AutoRequests++; throw 'Unwanted disconnect request during passive recovery' }
+function Reset-Replay {
+    Reset-Fixture
+    Apply-Split $script:Fixture
+    $script:Writes=@();$script:StopEvents=@();$script:AutoRequests=0
+    $script:SimulatedStop=$false;$script:DesktopUp=$false
+    $script:ReplayTime=[datetime]'2026-12-28T09:02:35'
+    $script:Ticks=0
+    $script:ReplayGuard=[pscustomobject]@{SeenSince=$null;Repairs=@()}
+    $script:ReplayMode='None'
+}
+function Start-Sleep {
+    param([int]$Seconds)
+    $script:ReplayTime=$script:ReplayTime.AddSeconds($Seconds)
+    $script:Ticks+=$Seconds
+    if ($script:Ticks -gt 90) { throw 'Recovery did not terminate.' }
+    if ($script:ReplayMode -eq 'Cancel') { $script:SimulatedStop=$true }
+    if ($script:ReplayMode -eq 'ReturnAtCleanup') { $script:FakeVpn.Status='Up' }
+    if ($script:ReplayMode -eq 'Repeat') {
+        if ($script:Ticks -ge 12 -and $script:FakeVpn.Status -ne 'Up') {
+            $script:FakeVpn.Status='Up'
+            Add-ReturnedVpnDefault
+        }
+        if ($script:Ticks -ge 18) { $script:SimulatedStop=$true }
+    }
+}
+try {
+    Reset-Replay
+    Assert ((Get-TransportFromLog @('Connected ipsec to 192.0.2.10(4501)','Connected ssl tunnel to 192.0.2.10(443)')) -eq 'SSL · TCP 443') 'Did not select latest successful transport.'
+    Assert ((Get-TransportFromLog @('Connected ipsec to 192.0.2.10(4501)','Open HTTPS control channel')) -eq 'IPSec · UDP 4501') 'HTTPS was mistaken for SSL tunneling.'
+    Assert ((Get-TransportFromLog @('Connected ipsec to 192.0.2.10(4501)','Trying to do SSL connection to 192.0.2.10(443)')) -eq '') 'A stale transport was displayed.'
+    $slow=[Threading.Tasks.TaskCompletionSource[Net.IPAddress[]]]::new()
+    $valid=[Threading.Tasks.TaskCompletionSource[Net.IPAddress[]]]::new()
+    $valid.SetResult([Net.IPAddress[]]@([Net.IPAddress]::Loopback))
+    $failed=[Threading.Tasks.TaskCompletionSource[Net.IPAddress[]]]::new()
+    $failed.SetCanceled()
+    Assert (Wait-DnsAnswer @($slow.Task,$valid.Task)) 'A slow name suppressed the available DNS result.'
+    Assert (Wait-DnsAnswer @($failed.Task,$valid.Task)) 'One rejected lookup blocked the working resolver.'
+    Assert (-not (Wait-DnsAnswer @($slow.Task) 10)) 'An unfinished lookup was reported as successful.'
+    Assert ((Confirm-RouteMismatch $script:Fixture) -eq 'Clear') 'Stable routes were not accepted on recheck.'
+    Add-ReturnedVpnDefault
+    Assert ((Confirm-RouteMismatch $script:Fixture) -eq 'Mismatch') 'A persistent wrong route was ignored.'
+    $script:FakeVpn.Status='Disabled'
+    Assert ((Confirm-RouteMismatch $script:Fixture) -eq 'VpnLost') 'An outage during route verification was treated as a fault.'
+    'PASS: DNS timeout, independent successful lookup, transient route recovery and sustained route mismatch.'
+    Reset-Replay
+    $result=Wait-VpnRecovery $script:Fixture $script:ReplayGuard
+    Assert ($result -eq 'Resumed' -and $script:Writes.Count -eq 0 -and $script:Ticks -ge 2) 'Intact split was needlessly changed.'
+    Reset-Replay
+    $script:FakeVpn.Status='Disabled'
+    $script:ReplayMode='Repeat'
+    $script:Routes=@($script:Routes | Where-Object InterfaceIndex -ne 3)
+    $result=Watch-VpnSession $script:Fixture
+    Assert ($result -eq 'Stopped' -and $script:StopEvents -contains 'VPN_RECONNECTING' -and $script:StopEvents -contains 'VPN_RESUMED' -and $script:StopEvents -contains 'READY') ('Reconnection did not reach ready state: '+($script:StopEvents -join ','))
+    Assert ($script:AutoRequests -eq 0 -and $script:StopEvents -notcontains 'VPN_DISCONNECTING' -and $script:StopEvents -notcontains 'VPN_DISCONNECTED') 'Reconnect sent a disconnect request.'
+    Assert (($script:Writes -join ',') -eq 'add 192.0.2.10/32,remove 0.0.0.0/0') 'Reconnect touched routes or DNS outside this session.'
+    Assert ($script:StopEvents -contains 'CONNECTION_DETAIL') 'Missing live status after recovery.'
+    'PASS: 12-second GlobalProtect outage, stable restored routes, transport detection, re-verification and no disconnect request.'
+
+    foreach ($change in @('Address','Gateway','Adapter','Default','UnknownTarget','HalfDefault','IPv6')) {
+        Reset-Replay
+        Add-ReturnedVpnDefault
+        switch ($change) {
+            'Address' { $script:FakeAddress='10.8.0.5' }
+            'Gateway' { $script:Routes[0].NextHop='10.20.0.55' }
+            'Adapter' { $script:FakeVpn.InterfaceGuid='{22222222-2222-2222-2222-222222222222}' }
+            'Default' { $script:Routes[-1].NextHop='10.8.0.3' }
+            'UnknownTarget' { $script:Fixture.AddedTargets=@(); $script:Routes=@($script:Routes | Where-Object DestinationPrefix -ne '192.0.2.10/32') }
+            'HalfDefault' { $script:Routes+=[pscustomobject]@{InterfaceIndex=3;DestinationPrefix='128.0.0.0/1'} }
+            'IPv6' { $script:Routes+=[pscustomobject]@{InterfaceIndex=3;DestinationPrefix='::/0'} }
+        }
+        $outcome=Wait-VpnRecovery $script:Fixture $script:ReplayGuard 4
+        Assert ($outcome -eq 'VpnLost' -and $script:Writes.Count -eq 0) ('Incorrect snapshot reused: '+$change)
+        $blocked=$false
+        try { Complete-VpnSession 'VpnLost' $script:Fixture $false } catch { $blocked=$true }
+        Assert ($blocked -and $script:AutoRequests -eq 0 -and $script:Writes.Count -eq 0 -and $script:StopEvents -notcontains 'VPN_DISCONNECT_MANUAL') ('Cleanup affected a different tunnel: '+$change)
+    }
+    Reset-Replay
+    $script:FakeVpn.Status='Disabled'
+    $outcome=Wait-VpnRecovery $script:Fixture $script:ReplayGuard
+    Assert ($outcome -eq 'VpnLost' -and $script:Ticks -eq 30 -and !$script:Writes.Count) 'Incorrect grace window.'
+    $script:ReplayMode='ReturnAtCleanup'
+    $blocked=$false
+    try { Complete-VpnSession $outcome $script:Fixture $false } catch { $blocked=$true }
+    Assert ($blocked -and !$script:AutoRequests -and !$script:Writes.Count -and $script:StopEvents -notcontains 'VPN_DISCONNECTING') 'The cleanup race disconnected a recovered VPN.'
+    Reset-Replay
+    $script:FakeVpn.Status='Disabled'; $script:ReplayMode='Cancel'
+    Assert ((Wait-VpnRecovery $script:Fixture $script:ReplayGuard) -eq 'Stopped' -and $script:Ticks -eq 1) 'Explicit stop ignored during grace.'
+    'PASS: 30-second outage, last-moment reconnection, seven changed network scenarios and explicit stop during retry.'
+} finally {
+    Remove-Item Function:\Get-Date,Function:\Start-Sleep,Function:\Start-Process
 }

@@ -121,6 +121,7 @@ namespace GlobalProtectorWiFi {
         }
     }
     internal static class NativeLogin {
+        const int LoginWindowWaitMinutes=5;
         static readonly string[] ConnectNames={"连接","Connect"};
         static readonly string[] SubmitNames={"连接","Connect","登录","Login","Sign In","Sign in","确定","OK"};
         static bool Match(string value,string[] choices){return choices.Any(x=>String.Equals((value??"").Trim(),x,StringComparison.OrdinalIgnoreCase));}
@@ -133,7 +134,7 @@ namespace GlobalProtectorWiFi {
         }
         static bool Warning(string text){string lower=text.ToLowerInvariant();return new[]{"验证码","动态密码","一次性","安全码","多因素","证书","代理","proxy","certificate","one-time","otp","saml","token","verification code","passcode","security code"," pin"}.Any(x=>lower.Contains(x));}
         internal static string Run(LoginProfile profile,bool allowConnect,CancellationToken cancel,Action<string> notice) {
-            bool clicked=false,notified=false;int? boundPid=null;DateTime boundStart=DateTime.MinValue;string trustedPath=null;DateTime until=allowConnect?DateTime.UtcNow.AddMinutes(2):DateTime.MaxValue;var observed=new HashSet<string>();
+            bool clicked=false,notified=false;int? boundPid=null;DateTime boundStart=DateTime.MinValue;string trustedPath=null;DateTime until=allowConnect?DateTime.UtcNow.AddMinutes(LoginWindowWaitMinutes):DateTime.MaxValue;var observed=new HashSet<string>();
             try {
                 LoginRules.Validate(profile);
                 LoginDiagnostics.Event("LOGIN_START",new{AllowConnect=allowConnect});
@@ -198,7 +199,7 @@ namespace GlobalProtectorWiFi {
                     }
                     if(cancel.WaitHandle.WaitOne(600))cancel.ThrowIfCancellationRequested();
                 }
-                LoginDiagnostics.Event("WINDOW_TIMEOUT");return "自动登录超时：未检测到可填写的窗口。";
+                LoginDiagnostics.Event("WINDOW_TIMEOUT");return "已等待 "+LoginWindowWaitMinutes+" 分钟，尚未出现可自动填写的登录窗口。";
             }catch(OperationCanceledException){LoginDiagnostics.Event("LOGIN_CANCELLED");return "";}catch(Exception e){LoginDiagnostics.Event("LOGIN_EXCEPTION",new{Type=e.GetType().Name,HResult=e.HResult});return "自动登录失败："+e.GetType().Name+"。请查看登录诊断日志。";}
         }
     }

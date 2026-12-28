@@ -21,6 +21,7 @@ try {
     function Find-LocalRelay { if ($script:relayRunning) { [pscustomobject]@{Id=123} } }
     function Start-VietnamLocalRelay { $script:relayRunning=$true; $script:steps+='relay' }
     function Start-VietnamRemoteDesktop { $script:steps+='rdp' }
+    function Find-StartingVietnamRemoteDesktop { if ($script:desktopStarting) { [pscustomobject]@{Id=789} } }
     function Find-ConnectedRemoteDesktop { if ($script:desktopConnected) { [pscustomobject]@{Id=456} } }
     function Test-RemoteDesktopRelayPlugin { return $script:pluginLoaded }
     function Test-WebRelay([int]$RelayId) { Assert ($RelayId -eq 123) 'An unrelated relay port was checked.'; return $script:ready }
@@ -44,7 +45,6 @@ try {
     Invoke-VietnamWeb $true | Out-Null
     Assert (($script:steps -join ',') -eq 'browser') 'An active mapping should open without a second RDP window.'
 
-    function Find-StartingVietnamRemoteDesktop { if ($script:desktopStarting) { [pscustomobject]@{Id=789} } }
     function Test-VietnamRemoteDesktopReachable { return $script:reachable }
     $script:steps=@(); $script:relayRunning=$false; $script:desktopStarting=$false; $script:reachable=$true
     Invoke-VietnamTransferReconnect | Out-Null
@@ -58,5 +58,28 @@ try {
     $script:reachable=$true
     Invoke-VietnamTransferReconnect | Out-Null
     Assert (($script:steps -join ',') -eq 'relay,rdp') 'Upload recovery did not restart the relay and reopen the lost desktop.'
+    function Test-VietnamVpnRoute { return $script:routeOk }
+    function Test-VietnamRemoteDesktopReachable {
+        $script:probes++
+        if ($script:changing) { $script:routeOk=$false }
+        return $script:probes -ge $script:answersAfter
+    }
+    $script:answersAfter=2; $script:probes=0; $script:routeOk=$true
+    $script:steps=@(); $script:ready=$true
+    Invoke-VietnamWeb $true -Recover | Out-Null
+    Assert (!$script:steps.Count -and !$script:probes) 'A working relay was reopened after recovery.'
+    $script:ready=$false; $script:desktopStarting=$true
+    Invoke-VietnamWeb $true -Recover | Out-Null
+    Assert (($script:steps -join ',') -eq 'wait' -and !$script:probes) 'Recovery duplicated a pending RDP window.'
+    $script:ready=$false; $script:desktopStarting=$false; $script:steps=@()
+    Invoke-VietnamWeb $true -Recover | Out-Null
+    Assert (($script:steps -join ',') -eq 'wait,rdp,wait' -and $script:probes -eq 2) 'Recovery did not wait for RDP or opened duplicate windows.'
+    $script:ready=$false; $script:steps=@(); $script:probes=0; $script:routeOk=$false
+    Invoke-VietnamWeb $true -Recover | Out-Null
+    Assert (!$script:probes -and $script:steps -notcontains 'rdp' -and $script:steps.Count -eq 5) 'Probe escaped VPN or unlimited retries.'
+    $script:ready=$false; $script:steps=@(); $script:routeOk=$true; $script:changing=$true; $script:answersAfter=1
+    Invoke-VietnamWeb $true -Recover | Out-Null
+    Assert ($script:probes -eq 1 -and $script:steps -notcontains 'rdp') 'RDP opened after route changed during probe.'
+    Write-Output 'PASS: bounded VPN-only recovery reuses pending windows, waits for the target and leaves existing browser tabs alone.'
     Write-Output 'PASS: VPN scope, packaged relay, browser readiness and upload recovery without duplicate RDP windows.'
 } finally { Remove-Item -LiteralPath $file -ErrorAction SilentlyContinue }

@@ -1,4 +1,4 @@
-﻿param([ValidateSet('Manual','Automatic','DefaultSite','Ssh','FileTransfer','ResumeTransfer','Library')][string]$Mode = 'Manual',[string]$TransferApp)
+﻿param([ValidateSet('Manual','Automatic','Recover','DefaultSite','Ssh','FileTransfer','ResumeTransfer','Library')][string]$Mode = 'Manual',[string]$TransferApp)
 $ErrorActionPreference = 'Stop'
 $target = '10.213.134.31'
 $webUrl = 'http://127.0.0.1:23180/'
@@ -122,7 +122,8 @@ function Start-VietnamLocalRelay {
     if ($plugin -and (Test-Path -LiteralPath $plugin -PathType Leaf) -and
         (Get-FileHash -LiteralPath $plugin).Hash -eq (Get-FileHash -LiteralPath (Join-Path $PSScriptRoot 'RdpWebChannel.dll')).Hash) {
         $oldWorker = Join-Path (Split-Path -LiteralPath $plugin) 'LocalRelay.exe'
-        $compatiblePrevious = @('1C989B4088656FE1D733AA178A3C64C0C12B7CC1FA777278D8B9C013E15F97D4',
+        $compatiblePrevious = @('2ACE10CB3A3E72EF4CECA2E7A28239FC68CE3CDBDB7EF786585418A73901FC3B',
+                                '1C989B4088656FE1D733AA178A3C64C0C12B7CC1FA777278D8B9C013E15F97D4',
                                 'FBA70BA3B4610CCB3666D2293DD3237C6F6E9DED49A9E4CEE236C7B979E82E39',
                                 'A797C1FF89FE057ACBE80EDE2D96B56845EC7C1D008E78EF5F140059C28514B6',
                                 '7140A8DBF6D8C630E0FFE554CD1A0C55E40F513714F2D3A0C480E02B5787AB4C',
@@ -144,7 +145,30 @@ function Start-VietnamLocalRelay {
     & (Join-Path $PSScriptRoot 'Start-LocalBackground.ps1')
 }
 
-function Invoke-VietnamWeb([bool]$OpenBrowser) {
+function Test-VietnamVpnRoute {
+    try {
+        $route=@(Find-NetRoute -RemoteIPAddress $target -ErrorAction Stop | Where-Object { $null -ne $_.DestinationPrefix })
+        if ($route.Count -ne 1 -or $route[0].DestinationPrefix -ne ($target+'/32')) { return $false }
+        $nic=Get-NetAdapter -InterfaceIndex $route[0].InterfaceIndex -ErrorAction Stop
+        return $nic.Status -eq 'Up' -and $nic.InterfaceDescription -like 'PANGP*'
+    } catch { return $false }
+}
+
+function Wait-VietnamDesktop {
+    # The official client and mstsc both retry independently. Give existing
+    # windows priority, and never open a new one on an unrelated 10.x network.
+    foreach ($delay in @(0,2,4,6,8,10)) {
+        if ($delay) { Start-Sleep -Seconds $delay }
+        if ((Find-ConnectedRemoteDesktop) -or (Find-StartingVietnamRemoteDesktop)) { return 'Existing' }
+        if ((Test-VietnamVpnRoute) -and (Test-VietnamRemoteDesktopReachable) -and (Test-VietnamVpnRoute)) {
+            if ((Find-ConnectedRemoteDesktop) -or (Find-StartingVietnamRemoteDesktop)) { return 'Existing' }
+            return 'Reachable'
+        }
+    }
+    return 'Unavailable'
+}
+
+function Invoke-VietnamWeb([bool]$OpenBrowser,[switch]$Recover) {
     $relay = Find-LocalRelay
     if (!$relay) {
         Start-VietnamLocalRelay
@@ -152,14 +176,26 @@ function Invoke-VietnamWeb([bool]$OpenBrowser) {
     }
     if (!$relay) { throw '本机网页中转未启动。' }
     if ($OpenBrowser -and (Test-WebRelay $relay.Id)) {
+        if ($Recover) { Write-Output '越南网页中转已恢复。'; return }
         Open-VietnamDesktop $webUrl
         Write-Output '越南网页已打开。'
         return
     }
     $desktop = if ($OpenBrowser) { Find-ConnectedRemoteDesktop }
     if (!$desktop) {
-        Start-VietnamRemoteDesktop
-        if ($OpenBrowser) { Write-Output '远程桌面已打开。请完成登录，网页会自动打开。' }
+        $action=if ($Recover) { Wait-VietnamDesktop }
+                elseif ($OpenBrowser -and (Find-StartingVietnamRemoteDesktop)) { 'Existing' }
+                else { 'Start' }
+        if ($action -eq 'Unavailable') {
+            Write-Output '远程桌面暂不可达。请稍后点击「打开越南网页」重试。'
+            return
+        }
+        if ($action -eq 'Existing') { Write-Output '正在等待已有远程桌面窗口恢复，请检查登录提示。' }
+        else {
+            Start-VietnamRemoteDesktop
+            if ($Recover) { Write-Output '远程桌面已重新打开，请按窗口提示登录。' }
+            elseif ($OpenBrowser) { Write-Output '远程桌面已打开。请完成登录，网页会自动打开。' }
+        }
     } elseif (Test-RemoteDesktopRelayPlugin $desktop $relay) {
         Write-Output '已检测到当前远程桌面连接，正在等待网页中转。'
     } else {
@@ -172,6 +208,7 @@ function Invoke-VietnamWeb([bool]$OpenBrowser) {
         Start-Sleep -Seconds 2
         if (!(Get-Process -Id $relay.Id -ErrorAction SilentlyContinue)) { throw '本机网页中转已退出。' }
         if (Test-WebRelay $relay.Id) {
+            if ($Recover) { Write-Output '越南网页中转已恢复。'; return }
             Open-VietnamDesktop $webUrl
             Write-Output '越南网页已打开。'
             return
@@ -220,6 +257,8 @@ if ($Mode -ne 'Library') {
             if (!(Test-Path -LiteralPath $ssh -PathType Leaf)) { throw '请先安装 Windows 的 OpenSSH 客户端。' }
             Open-VietnamDesktop $ssh '-p 23222 -o HostKeyAlias=10.214.1.18 cisdi@127.0.0.1'
             Write-Output '现场 SSH 已打开，请按平时方式登录。'
+        } elseif ($Mode -eq 'Recover') {
+            Invoke-VietnamWeb $true -Recover
         } else { Invoke-VietnamWeb ($Mode -eq 'Automatic') }
     }
     catch { Write-Output ('越南网页中转未启动：' + $_.Exception.Message); exit 1 }
